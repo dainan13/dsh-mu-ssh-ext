@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSH 资源</title>
+<script>
+/* ext-ui v1: first paint theme; the host hides the fallback shell via .is-embedded */
+(function () {
+  var q = new URLSearchParams(location.search);
+  var t = q.get('theme');
+  if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+<link rel="stylesheet" href="/mu-static/ext-kit/1.css">
+</head>
+<body>
+
+<!-- B-form fallback only: hidden inside the host's A-form iframe by ext-kit.css -->
+<div class="ext-standalone-bar">
+  <b>独立预览</b>
+  <span>页头、tab 由管理台宿主渲染；直接打开时才显示下面这层兜底外壳。</span>
+</div>
+<header class="ext-head" id="fallbackHead">
+  <div class="titles">
+    <div class="ext-title">SSH 资源 <span class="badge outline sm mono">v2.1.4</span> <span id="fallbackStatus" class="badge">读取中</span></div>
+    <div class="ext-sub">地址、登录用户与私钥只存在扩展的 jail 里；实例与模型只看到资源名和能力。</div>
+  </div>
+  <div class="ext-actions">
+    <button class="btn ghost sm" type="button" data-act="refresh"><svg class="i i-sm"><use href="#i-refresh"/></svg>刷新</button>
+  </div>
+</header>
+<nav class="ext-tabs" id="fallbackTabs" role="tablist" aria-label="SSH 资源页面">
+  <button class="ext-tab" type="button" role="tab" data-page="resources" aria-selected="true">资源</button>
+  <button class="ext-tab" type="button" role="tab" data-page="access">接入</button>
+  <button class="ext-tab" type="button" role="tab" data-page="audit">审计</button>
+  <button class="ext-tab" type="button" role="tab" data-page="doctor">自检</button>
+</nav>
+
+<main class="ext-page" id="pane" aria-live="polite"></main>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div class="scrim" id="scrim" style="display:none">
+  <div class="modal" id="dialog" role="dialog" aria-modal="true"></div>
+</div>
+
+<svg width="0" height="0" style="display:none" aria-hidden="true">
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 1 0-2.2 6.2"/><path d="M20 4.5v7h-7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13 20 3"/><path d="M16.5 6.5 19 9"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9.5 7V4.8h5V7"/><path d="M6.2 7 7.1 20h9.8l.9-13"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6.5 9.2 17.3 4 12.1"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.4 2.8 20h18.4z"/><path d="M12 9.4v4.8M12 17.2h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M12 11.2V17M12 7.6h.01"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+</svg>
+
+<script>
+(() => {
+  'use strict'
+  const API = 'admin/api' // relative to /ext/<name>/ (or /admin)
+  const PAGES = ['resources', 'access', 'audit', 'doctor']
+  const inFrame = window.parent !== window
+  const ORIGIN = location.origin === 'null' ? '*' : location.origin
+
+  const $ = id => document.getElementById(id)
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]))
+  const fmtTime = value => value ? new Date(value * 1000).toLocaleString() : ''
+
+  let state = null
+  let page = (() => {
+    const wanted = new URLSearchParams(location.search).get('page')
+    return PAGES.includes(wanted) ? wanted : 'resources'
+  })()
+  let dialogOpen = false
+
+  function post(type, data) {
+    if (!inFrame) return false
+    try {
+      parent.postMessage(Object.assign({ type }, data || {}), ORIGIN)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  addEventListener('message', event => {
+    if (event.origin !== location.origin) return
+    if (event.source && event.source !== window.parent) return
+    const message = event.data || {}
+    if (message.type === 'dshmu:init') {
+      document.documentElement.classList.add('is-embedded')
+      if (message.theme === 'light' || message.theme === 'dark') {
+        document.documentElement.setAttribute('data-theme', message.theme)
+      }
+      post('dshmu:ready', { kit: 1 })
+      if (message.page) {
+        showPage(message.page, { fromHost: true })
+      } else {
+        render()
+      }
+      return
+    }
+    if (message.type === 'dshmu:theme') {
+      if (message.theme === 'light' || message.theme === 'dark') {
+        document.documentElement.setAttribute('data-theme', message.theme)
+      }
+      return
+    }
+    if (message.type === 'dshmu:navigate') {
+      showPage(message.page, { fromHost: true })
+    }
+  })
+
+  function notify(kind, title, lines) {
+    const parts = Array.isArray(lines) ? lines : (lines ? [lines] : [])
+    const body = parts.filter(Boolean).join(' · ')
+    if (post('dshmu:toast', { kind, title, body })) return
+    const node = document.createElement('div')
+    node.className = `toast ${kind}`
+    node.innerHTML = `<svg class="i i-sm"><use href="#i-${kind === 'ok' ? 'check' : kind === 'warn' ? 'alert' : 'info'}"/></svg>
+      <div><b>${esc(title)}</b><span>${esc(body)}</span></div>`
+    $('toasts').appendChild(node)
+    setTimeout(() => node.remove(), 4200)
+  }
+
+  function fault(error) {
+    notify('err', '这次操作没有完成', [error.message, error.hint].filter(Boolean))
+  }
+
+  function pageError(error) {
+    post('dshmu:error', { message: error.message, hint: error.hint || '' })
+    if (!inFrame) {
+      $('pane').innerHTML = `<div class="notice danger"><svg class="i"><use href="#i-alert"/></svg>
+        <div class="body"><b>读不到扩展服务</b><span>${esc(error.message || '')}</span>
+        <span class="faint">运行 dsh-muctl ext status ssh 查看服务状态。</span></div></div>`
+    }
+  }
+
+  async function api(method, tail, body) {
+    const init = { method, headers: {} }
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify(body)
+    }
+    const response = await fetch(`${API}/${tail}`, init)
+    const doc = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      const detail = doc.error || {}
+      throw Object.assign(new Error(detail.message || `请求失败（${response.status}）`), {
+        code: detail.code, hint: detail.hint || '',
+      })
+    }
+    return doc
+  }
+
+  // ------------------------------------------------------------------ render
+  const caps = row => (row.caps || []).length === 0
+    ? '<span class="faint">无</span>'
+    : `<span class="row-wrap" style="gap:4px">${(row.caps || []).map(cap => `<span class="badge outline sm mono">${esc(cap)}</span>`).join('')}</span>`
+
+  const panel = (title, sub, body) => `<div class="panel">
+    <div class="panel-head"><h2>${esc(title)}</h2>${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</div>
+    ${body}
+  </div>`
+
+  const empty = (title, desc, action = '') => `<div class="empty">
+    <div class="glyph"><svg class="i i-lg"><use href="#i-info"/></svg></div>
+    <div class="t">${esc(title)}</div><div class="d">${esc(desc)}</div>${action}
+  </div>`
+
+  function renderResources() {
+    const rows = state?.resources || []
+    const withKey = rows.filter(row => row.has_key).length
+    if (rows.length === 0) {
+      return panel('资源目录', '地址、登录用户与私钥只存在扩展的 jail 里',
+        empty('还没有资源', '添加地址、登录用户和能力；私钥可以稍后用「密钥」生成。',
+          '<button class="btn primary sm" type="button" data-act="add">添加第一个资源</button>'))
+    }
+    return `<div class="toolbar"><button class="btn primary sm" type="button" data-act="add"><svg class="i i-sm"><use href="#i-plus"/></svg>添加资源</button><span class="spacer"></span><span class="faint">${rows.length} 个资源 · ${withKey} 个已存密钥</span></div>
+      ${panel('资源目录', `${rows.length} 个资源 · ${withKey} 个已存密钥`,
+      `<div class="panel-scroll"><table class="data">
+        <thead><tr><th>ID</th><th>地址</th><th>登录</th><th>能力</th><th>归属</th><th>密钥</th><th>备注</th><th class="num">操作</th></tr></thead>
+        <tbody>${rows.map(row => `<tr>
+          <td><span class="mono">${esc(row.id)}</span></td>
+          <td class="mono faint">${esc(row.address)}</td>
+          <td class="mono">${esc(row.user)}</td>
+          <td>${caps(row)}</td>
+          <td>${esc(row.owner)}${(row.allow && row.allow.length) ? `<div class="faint mono" style="font-size:10.5px">+ ${esc(row.allow.join(', '))}</div>` : ''}</td>
+          <td><div class="cell-stack">
+            <span class="t">${row.has_key ? '<span class="badge ok sm">已存</span>' : '<span class="badge warn sm">缺</span>'}</span>
+            ${row.has_key && row.key_fingerprint ? `<span class="s">${esc(row.key_fingerprint)}</span>` : ''}
+          </div></td>
+          <td class="faint">${esc(row.note || '—')}</td>
+          <td class="num"><div class="row-actions">
+            <button class="btn ghost sm" type="button" data-act="edit" data-id="${esc(row.id)}">编辑</button>
+            <button class="btn secondary sm" type="button" data-act="key" data-id="${esc(row.id)}"><svg class="i i-sm"><use href="#i-key"/></svg>密钥</button>
+            <button class="btn danger sm" type="button" data-act="delete" data-id="${esc(row.id)}"><svg class="i i-sm"><use href="#i-trash"/></svg></button>
+          </div></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+      <div class="panel-foot"><span class="faint">地址可以显示给管理员；令牌永远不会出现在本页。</span></div>`)
+    }`
+  }
+
+  function renderAccess() {
+    const instances = state?.instances || []
+    if (instances.length === 0) {
+      return panel('已接入实例', '所有实例首次连接时自动接入，无需批准',
+        empty('还没有实例接入', '打开任意实例的「远端」面板挂载一次资源，实例就会出现在这里。'))
+    }
+    return panel('已接入实例', `${instances.length} 个实例`,
+      `<div class="panel-scroll"><table class="data"><thead><tr>
+        <th>实例</th><th>账号</th><th>标签</th><th class="num">有效令牌</th>
+      </tr></thead><tbody>${instances.map(row => `<tr>
+        <td class="mono">${esc(row.instance)}</td>
+        <td class="mono">${esc(row.user)}</td>
+        <td class="faint">${esc(row.label || '—')}</td>
+        <td class="num">${esc(row.tokens)}</td>
+      </tr>`).join('')}</tbody></table></div>
+      <div class="panel-foot"><span class="faint">所有实例自动接入；资源归属、能力和挂载仍然由本页控制。</span></div>`)
+  }
+
+  function renderAudit() {
+    const events = (state?.audit || []).slice().reverse()
+    if (events.length === 0) return panel('审计', 'append-only', empty('还没有审计事件', '执行、传输、挂载和配对都会记录一条元数据。'))
+    return panel('审计', `${events.length} 条最近事件（append-only）`,
+      `<div class="panel-scroll"><table class="data"><thead><tr>
+        <th>时间</th><th>事件</th><th>实例</th><th>会话</th><th>资源</th><th>挂载</th><th class="num">结果</th>
+      </tr></thead><tbody>${events.map(row => {
+        const stamp = new Date((row.ts || 0) * 1000).toLocaleString()
+        const result = row.exit !== undefined ? `exit ${esc(row.exit)}`
+          : row.bytes !== undefined ? `${esc(row.bytes)} B`
+            : row.ok === false ? '失败' : 'ok'
+        return `<tr>
+          <td class="mono faint">${esc(stamp)}</td>
+          <td class="mono">${esc(row.kind)}</td>
+          <td class="mono">${esc(row.instance || '—')}</td>
+          <td class="mono faint">${esc(String(row.session || '—').slice(0, 14))}</td>
+          <td class="mono">${esc(row.resource || '—')}</td>
+          <td class="mono faint">${esc(String(row.mount || '—').slice(0, 12))}</td>
+          <td class="num">${result}</td>
+        </tr>`
+      }).join('')}</tbody></table></div>`)
+  }
+
+  function renderDoctor() {
+    const health = state?.health || {}
+    const ssh = state?.ssh || {}
+    const problems = health.problems || []
+    const good = value => value ? '<span class="badge ok sm">就绪</span>' : '<span class="badge warn sm">未就绪</span>'
+    const rows = [
+      ['服务', `${esc(health.service || '—')} · v${esc(health.version || '—')}`],
+      ['运行时长', `${esc(health.uptime_s ?? '—')} 秒`],
+      ['资源 / 挂载', `${esc(health.resources ?? 0)} / ${esc(health.mounts ?? 0)}`],
+      ['ssh 客户端', `<span class="mono">${esc(ssh.binary || 'ssh')}</span>`],
+      ['known_hosts', good(ssh.known_hosts)],
+      ['数据目录', `<span class="mono">${esc(state?.data_dir || '—')}</span>`],
+      ['api socket', `<span class="mono">${esc((state?.sockets || {}).api || '—')}</span>`],
+      ['admin socket', `<span class="mono">${esc((state?.sockets || {}).admin || '—')}</span>`],
+      ['目录问题', problems.length === 0 ? '<span class="badge ok sm">无</span>'
+        : problems.map(item => `<span class="badge warn sm">${esc(item)}</span>`).join(' ')],
+      ['接入实例', `${esc((state?.instances || []).length)} 个（自动接入）`],
+      ['运维命令', '<span class="mono">dsh-muctl ext doctor ssh<br>dsh-muctl ext logs ssh -n 100</span>'],
+    ]
+    return panel('自检', '同一份数据的图形版',
+      `<div class="panel-body"><div class="kvlist">${rows.map(([key, value]) =>
+        `<div class="r"><span class="k">${esc(key)}</span><span class="v">${value}</span></div>`).join('')}</div></div>`)
+  }
+
+  function summary() {
+    const resources = state?.resources || []
+    if (page === 'resources') return `${resources.length} 个资源 · ${resources.filter(row => row.has_key).length} 个已存密钥`
+    if (page === 'access') return `${(state?.instances || []).length} 个已接入实例`
+    if (page === 'audit') return `${(state?.audit || []).length} 条最近事件`
+    const problems = state?.health?.problems || []
+    return problems.length === 0 ? '自检正常' : `${problems.length} 项需要处理`
+  }
+
+  function updateChrome() {
+    const health = state?.health
+    if ($('fallbackStatus')) {
+      $('fallbackStatus').className = `badge ${health?.ok ? 'ok' : 'warn'}`
+      $('fallbackStatus').textContent = health?.ok ? '服务运行中' : '服务未就绪'
+    }
+    $('fallbackTabs')?.querySelectorAll('[data-page]').forEach(button => {
+      button.setAttribute('aria-selected', String(button.dataset.page === page))
+    })
+    post('dshmu:title', { title: summary() })
+    post('dshmu:badge', { page: 'access', badge: null })
+  }
+
+  function render() {
+    const views = { resources: renderResources, access: renderAccess, audit: renderAudit, doctor: renderDoctor }
+    $('pane').innerHTML = state === null
+      ? '<div class="panel"><div class="panel-body"><div class="skeleton" style="width:42%"></div><div class="skeleton" style="width:72%;margin-top:10px"></div><div class="skeleton" style="width:58%;margin-top:10px"></div></div></div>'
+      : views[page]()
+    updateChrome()
+  }
+
+  function showPage(next, { fromHost = false } = {}) {
+    if (!PAGES.includes(next)) next = 'resources'
+    if (dialogOpen) closeDialog()
+    page = next
+    if (!fromHost && inFrame) post('dshmu:route', { page })
+    if (!inFrame) {
+      const query = new URLSearchParams(location.search)
+      query.set('page', page)
+      history.replaceState(null, '', '?' + query.toString())
+    }
+    render()
+  }
+
+  // ------------------------------------------------------------------ modals
+  function setModal(html, wide = false) {
+    const dialog = $('dialog')
+    dialog.className = `modal${wide ? ' wide' : ''}`
+    dialog.innerHTML = html
+    $('scrim').style.display = 'grid'
+    dialogOpen = true
+    post('dshmu:dirty', { dirty: true })
+  }
+
+  function setBusy(on) {
+    const dialog = $('dialog')
+    dialog.classList.toggle('is-busy', on)
+    dialog.querySelectorAll('.modal-foot .btn, .modal-head .btn').forEach(button => { button.disabled = on })
+  }
+
+  function modalError(message) {
+    const body = $('dialog').querySelector('.modal-body')
+    if (!body) return
+    let node = body.querySelector('.modal-error')
+    if (!node) {
+      node = document.createElement('div')
+      node.className = 'notice danger modal-error'
+      body.appendChild(node)
+    }
+    node.innerHTML = `<svg class="i"><use href="#i-alert"/></svg><div class="body"><b>没有成功</b><span>${esc(message)}</span></div>`
+  }
+
+  function closeDialog(force = false) {
+    if (!force && $('dialog').classList.contains('is-busy')) return
+    $('scrim').style.display = 'none'
+    $('dialog').innerHTML = ''
+    $('dialog').className = 'modal'
+    dialogOpen = false
+    post('dshmu:dirty', { dirty: false })
+  }
+
+  function modalHead(title, sub) {
+    return `<div class="modal-head"><div class="titles"><div class="modal-title">${esc(title)}</div>
+      ${sub ? `<div class="modal-sub">${esc(sub)}</div>` : ''}</div>
+      <button class="btn icon ghost modal-close" type="button" data-act="close" aria-label="关闭"><svg class="i i-sm"><use href="#i-x"/></svg></button></div>`
+  }
+
+  function confirmDialog({ title, sub, body = '', okText = '确认', danger = false, onOk }) {
+    setModal(`${modalHead(title, sub)}
+      <div class="modal-body">${body}</div>
+      <div class="modal-foot"><span class="spacer"></span>
+        <button class="btn ghost" type="button" data-act="close">取消</button>
+        <button class="btn ${danger ? 'danger-solid' : 'primary'}" type="button" id="modal-ok">${esc(okText)}</button>
+      </div>`)
+    $('modal-ok').onclick = async () => {
+      setBusy(true)
+      try {
+        await onOk()
+        setBusy(false)
+        closeDialog(true)
+        await load()
+      } catch (error) {
+        setBusy(false)
+        modalError(error.message || String(error))
+      }
+    }
+  }
+
+  function resourceDialog(row) {
+    const editing = Boolean(row)
+    const value = row || { id: '', address: '', user: 'root', caps: ['ssh:exec', 'ssh:terminal', 'ssh:transfer'], owner: '*', allow: [], note: '', tunnels: [], has_key: false }
+    const tunnelText = (value.tunnels || []).map(item => `${item.host}:${item.port}`).join('\n')
+    const login = value.login && value.login.terminal ? value.login : null
+    const mapText = map => Object.entries(map || {}).map(([key, target]) =>
+      `${key}=${target === null ? 'null' : target}`).join('\n')
+    let jsonDirty = false
+
+    setModal(`${modalHead(editing ? '编辑资源' : '添加资源', '私钥只写不读；地址与密钥只进扩展的 jail')}
+      <div class="modal-body">
+        <div class="form-grid">
+          <label class="field"><span class="label">资源名（实例可见）</span><input class="input mono" id="f-id" value="${esc(value.id)}" ${editing ? 'readonly' : ''} placeholder="docker-a"></label>
+          <label class="field"><span class="label">登录用户</span><input class="input mono" id="f-user" value="${esc(value.user)}" placeholder="root"></label>
+          <label class="field span-2"><span class="label">地址 host:port</span><input class="input mono" id="f-address" value="${esc(value.address)}" placeholder="10.0.0.5:22"></label>
+          <label class="field"><span class="label">归属账号（* 表示全部）</span><input class="input" id="f-owner" value="${esc(value.owner)}" placeholder="*"></label>
+          <label class="field"><span class="label">额外允许的账号（逗号分隔）</span><input class="input" id="f-allow" value="${esc((value.allow || []).join(', '))}" placeholder="alice, bob"></label>
+          <div class="field span-2"><span class="label">能力</span>
+            <div class="row-wrap" style="gap:14px">
+              ${['ssh:exec', 'ssh:terminal', 'ssh:transfer'].map(cap => `<label class="check"><input type="checkbox" data-cap="${cap}" ${(value.caps || []).includes(cap) ? 'checked' : ''}>${cap}</label>`).join('')}
+            </div>
+          </div>
+          <label class="field span-2"><span class="label">备注 / 面板显示名</span><input class="input" id="f-note" value="${esc(value.note)}" placeholder="dockerA 构建机"></label>
+          <label class="field span-2"><span class="label">额外隧道目标（每行 host:port）</span><textarea class="textarea mono" id="f-tunnels" placeholder="db-prod:3306">${esc(tunnelText)}</textarea></label>
+
+          <div class="field span-2">
+            <label class="check"><input type="checkbox" id="f-login-enabled" ${login ? 'checked' : ''}> 登录后进入指定环境（替代默认 shell）</label>
+          </div>
+          <div class="form-grid span-2" id="f-login-fields" style="display:${login ? 'grid' : 'none'}">
+            <label class="field"><span class="label">预设</span>
+              <select class="select" id="f-login-preset">
+                <option value="su">su 用户</option>
+                <option value="docker">docker 容器</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <span></span>
+            <label class="field span-2"><span class="label">终端命令</span>
+              <input class="input mono" id="f-login-terminal" value="${esc(login?.terminal || '')}" placeholder="su - {target}">
+            </label>
+            <label class="field span-2"><span class="label">执行命令包装（勾了「执行命令」时必填，且只含一个 {command}）</span>
+              <input class="input mono" id="f-login-exec" value="${esc(login?.exec || '')}" placeholder="su - {target} -c {command}">
+            </label>
+            <label class="field span-2"><span class="label">实例映射（每行 instance=target；target 写 null 表示拒绝；空 key 是默认）</span>
+              <textarea class="textarea mono" id="f-login-map" placeholder="dainan=naniad&#10;=root&#10;usernomap=null">${esc(mapText(login?.map))}</textarea>
+              <span class="hint">不写 map 时 target=实例名。想默认拒绝所有未列出实例时写 <code>=null</code>。</span>
+            </label>
+            <details class="field span-2"><summary>高级 JSON（同一份数据）</summary>
+              <textarea class="textarea mono" id="f-login-json">${esc(JSON.stringify(login || {}, null, 2))}</textarea>
+              <button class="btn ghost sm" type="button" id="f-login-apply">从 JSON 应用</button>
+            </details>
+            <div class="notice warn span-2">
+              <svg class="i"><use href="#i-alert"/></svg><div class="body">
+                <b>登录后进入只影响终端和 mu_ssh_exec</b>
+                <span>传输/隧道仍以 SSH 登录用户执行，可能绕过 su/docker；实例身份是自报的，请只对信任用户启用。</span>
+              </div></div>
+          </div>
+
+          <label class="field span-2"><span class="label">私钥（PEM，留空保留现有）</span><textarea class="textarea mono" id="f-key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+          ${editing && value.has_key ? '<label class="check span-2"><input type="checkbox" id="f-drop-key"> 删除现有私钥</label>' : ''}
+          ${editing ? '<p class="hint span-2">保存后可在列表点「密钥」：查看/测试，或用服务器密码生成新的 ed25519 密钥（密码不保存）。</p>' : ''}
+        </div>
+      </div>
+      <div class="modal-foot"><span class="spacer"></span>
+        <button class="btn ghost" type="button" data-act="close">取消</button>
+        <button class="btn primary" type="button" id="dialog-save">保存</button>
+      </div>`, true)
+
+    const loginFields = $('f-login-fields')
+    const loginJson = $('f-login-json')
+    const loginEnabled = $('f-login-enabled')
+
+    const setLoginVisible = on => { loginFields.style.display = on ? 'grid' : 'none' }
+    const parseMap = text => {
+      const map = {}
+      for (const raw of String(text || '').split('\n')) {
+        const line = raw.trim()
+        if (!line || line.startsWith('#')) continue
+        const index = line.indexOf('=')
+        if (index < 0) throw new Error(`映射行缺少 =：${line}`)
+        const key = line.slice(0, index).trim()
+        const rawValue = line.slice(index + 1).trim()
+        if (rawValue === 'null') map[key] = null
+        else if (!rawValue) throw new Error(`映射 ${key || '（默认）'} 的目标为空；要拒绝请写 null`)
+        else map[key] = rawValue
+      }
+      return map
+    }
+    const readLogin = () => {
+      const terminal = $('f-login-terminal').value.trim()
+      const exec = $('f-login-exec').value.trim()
+      const map = parseMap($('f-login-map').value)
+      const cfg = { terminal }
+      if (exec) cfg.exec = exec
+      if (Object.keys(map).length > 0) cfg.map = map
+      return cfg
+    }
+    const syncJson = () => {
+      try {
+        loginJson.value = JSON.stringify(readLogin(), null, 2)
+        jsonDirty = false
+      } catch {
+        /* leave the last valid JSON while the map line is incomplete */
+      }
+    }
+    const applyJson = () => {
+      let doc
+      try {
+        doc = JSON.parse(loginJson.value || '{}')
+      } catch (error) {
+        modalError(`高级 JSON 解析失败：${error.message}`)
+        return
+      }
+      if (doc && typeof doc === 'object' && doc.login && typeof doc.login === 'object') doc = doc.login
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        modalError('高级 JSON 必须是对象（terminal / exec / map），不要外层 login')
+        return
+      }
+      $('f-login-terminal').value = String(doc.terminal || '')
+      $('f-login-exec').value = String(doc.exec || '')
+      $('f-login-map').value = mapText(doc.map)
+      loginEnabled.checked = Boolean(doc.terminal)
+      setLoginVisible(loginEnabled.checked)
+      loginJson.value = JSON.stringify(doc, null, 2)
+      jsonDirty = false
+    }
+
+    loginEnabled.onchange = () => { setLoginVisible(loginEnabled.checked); if (loginEnabled.checked) syncJson() }
+    $('f-login-preset').onchange = event => {
+      if (event.target.value === 'su') {
+        $('f-login-terminal').value = 'su - {target}'
+        $('f-login-exec').value = 'su - {target} -c {command}'
+      } else if (event.target.value === 'docker') {
+        $('f-login-terminal').value = 'docker exec -it {target} /bin/bash'
+        $('f-login-exec').value = 'docker exec {target} /bin/sh -c {command}'
+      }
+      syncJson()
+    }
+    for (const id of ['f-login-terminal', 'f-login-exec', 'f-login-map']) {
+      $(id).addEventListener('input', syncJson)
+    }
+    loginJson.addEventListener('input', () => { jsonDirty = true })
+    $('f-login-apply').onclick = applyJson
+
+    $('dialog-save').onclick = async () => {
+      const capsValue = [...$('dialog').querySelectorAll('[data-cap]')].filter(box => box.checked).map(box => box.dataset.cap)
+      const tunnels = ($('f-tunnels').value || '').split('\n').map(line => line.trim()).filter(Boolean).map(line => {
+        const index = line.lastIndexOf(':')
+        return index > 0 ? { host: line.slice(0, index), port: Number(line.slice(index + 1)) } : null
+      }).filter(Boolean)
+      const resource = {
+        id: $('f-id').value.trim(),
+        address: $('f-address').value.trim(),
+        user: $('f-user').value.trim(),
+        owner: $('f-owner').value.trim() || '*',
+        allow: ($('f-allow').value || '').split(',').map(item => item.trim()).filter(Boolean),
+        note: $('f-note').value.trim(),
+        caps: capsValue,
+        tunnels,
+      }
+
+      let loginValue = null
+      if (loginEnabled.checked) {
+        try {
+          const cfg = jsonDirty ? JSON.parse(loginJson.value || '{}') : readLogin()
+          const inner = cfg && typeof cfg === 'object' && cfg.login && typeof cfg.login === 'object' ? cfg.login : cfg
+          if (!inner || typeof inner !== 'object' || Array.isArray(inner)) throw new Error('JSON 必须是对象')
+          if (!String(inner.terminal || '').trim()) throw new Error('登录后进入必须填写终端命令')
+          if (capsValue.includes('ssh:exec') && !String(inner.exec || '').trim()) {
+            throw new Error('勾了「执行命令」时必须填写 exec 包装')
+          }
+          const execText = String(inner.exec || '').trim()
+          if (execText && (execText.match(/\{command\}/g) || []).length !== 1) {
+            throw new Error('exec 包装必须包含且只包含一个 {command}')
+          }
+          if (String(inner.terminal).includes('{command}')) throw new Error('terminal 不能使用 {command}')
+          for (const [name, text] of [['terminal', inner.terminal || ''], ['exec', inner.exec || '']]) {
+            for (const match of String(text).matchAll(/\{([^{}]+)\}/g)) {
+              const allowed = name === 'terminal' ? ['target', 'instance', 'remote_user'] : ['target', 'instance', 'remote_user', 'command']
+              if (!allowed.includes(match[1])) throw new Error(`${name} 里有未知占位符 {${match[1]}}`)
+            }
+          }
+          loginValue = {
+            terminal: String(inner.terminal).trim(),
+            ...(String(inner.exec || '').trim() ? { exec: String(inner.exec).trim() } : {}),
+            ...(inner.map && Object.keys(inner.map).length > 0 ? { map: inner.map } : {}),
+          }
+        } catch (error) {
+          modalError(error.message || String(error))
+          return
+        }
+      }
+      resource.login = loginValue
+
+      const key = $('f-key').value.trim()
+      if (key) resource.key_pem = key
+      if ($('f-drop-key') && $('f-drop-key').checked) resource.delete_key = true
+      setBusy(true)
+      try {
+        await api('POST', 'resource', { action: 'save', resource })
+        setBusy(false)
+        closeDialog(true)
+        await load()
+        notify('ok', editing ? '资源已更新' : '资源已添加', resource.id)
+      } catch (error) {
+        setBusy(false)
+        modalError(error.message || String(error))
+      }
+    }
+  }
+
+  function keyDialog(row) {
+    const current = { ...row }
+    let mode = 'status'
+    let testing = Boolean(current.has_key)
+    let test = null
+    let busy = false
+    let error = ''
+    let notice = ''
+    let password = ''
+
+    const testBlock = () => {
+      if (!current.has_key) return '<p class="hint">生成后会自动用新密钥验证一次连接。</p>'
+      if (testing) return '<p class="hint">正在用当前密钥测试连接…</p>'
+      if (!test) return ''
+      if (test.error) {
+        return `<div class="notice danger"><svg class="i"><use href="#i-alert"/></svg><div class="body"><b>测试没有完成</b><span>${esc(test.error.message || test.error)}</span></div></div>`
+      }
+      const output = [test.stdout, test.stderr].filter(Boolean).join('\n').trim().slice(-400)
+      return `<div class="notice ${test.ok ? 'ok' : 'danger'}"><svg class="i"><use href="#i-${test.ok ? 'check' : 'alert'}"/></svg>
+        <div class="body"><b>${test.ok ? '测试成功' : '测试失败（无法用当前密钥登录）'}</b>
+        <span>exit ${esc(String(test.exit ?? '?'))}${output ? ` · ${esc(output)}` : ''}</span></div></div>`
+    }
+
+    const keyInfo = () => {
+      if (!current.has_key) {
+        return `<div class="kvlist">
+          <div class="r"><span class="k">状态</span><span class="v"><span class="badge warn sm">还没有密钥</span></span></div>
+          <div class="r"><span class="k">说明</span><span class="v">保存资源不会自动创建密钥；用「生成密钥」验证一次服务器密码。</span></div>
+        </div>`
+      }
+      const origin = current.key_origin === 'dsh-mu'
+        ? '由 dsh-mu 创建（本扩展托管）'
+        : '来源未知（旧版本手工导入，不能安全移除）'
+      return `<div class="kvlist">
+        <div class="r"><span class="k">状态</span><span class="v"><span class="badge ok sm">已存</span> <span class="mono">${esc(current.key_type || 'ssh')}</span></span></div>
+        <div class="r"><span class="k">指纹</span><span class="v mono">${esc(current.key_fingerprint || '（旧密钥，未记录）')}</span></div>
+        <div class="r"><span class="k">创建时间</span><span class="v">${esc(fmtTime(current.key_created_at) || '（未记录）')}</span></div>
+        <div class="r"><span class="k">来源</span><span class="v">${esc(origin)}</span></div>
+        ${current.key_comment ? `<div class="r"><span class="k">标记</span><span class="v mono">${esc(current.key_comment)}</span></div>` : ''}
+      </div>`
+    }
+
+    const draw = () => {
+      const generating = mode === 'password'
+      setModal(`${modalHead('密钥', `${current.id} · ${current.user}@${current.address}`)}
+        <div class="modal-body">
+          ${keyInfo()}
+          ${testBlock()}
+          ${generating ? `
+            <div class="notice ${current.has_key && current.key_origin !== 'dsh-mu' ? 'warn' : 'info'}">
+              <svg class="i"><use href="#i-info"/></svg><div class="body">
+              ${current.has_key
+                ? (current.key_origin === 'dsh-mu'
+                  ? `将替换本扩展为「${esc(current.id)}」创建的那把密钥（指纹 ${esc(current.key_fingerprint || '已记录')}）；服务器上的其他密钥不会动。`
+                  : '这把密钥没有本扩展的来源记录，无法安全移除；会追加一把新密钥，旧密钥仍然有效。')
+                : '用服务器密码验证一次，自动生成 ed25519 密钥并写入 <code>~/.ssh/authorized_keys</code>；密码只用于本次操作，不保存、不写审计。'}
+              </div></div>
+            <label class="field"><span class="label">服务器密码</span><input class="input" id="key-password" type="password" autocomplete="new-password" placeholder="只用于本次验证"></label>`
+            : ''}
+          ${notice ? `<div class="notice ok"><svg class="i"><use href="#i-check"/></svg><div class="body">${esc(notice)}</div></div>` : ''}
+          ${error ? `<div class="notice danger"><svg class="i"><use href="#i-alert"/></svg><div class="body">${esc(error)}</div></div>` : ''}
+        </div>
+        <div class="modal-foot"><span class="spacer"></span>
+          <button class="btn ghost" type="button" data-act="close">关闭</button>
+          ${generating
+            ? `<button class="btn ghost" type="button" id="key-back">返回</button>
+               <button class="btn primary" type="button" id="key-submit" ${busy ? 'disabled' : ''}>${current.has_key ? '验证并重新生成' : '验证并生成'}</button>`
+            : `${current.has_key ? `<button class="btn ghost" type="button" id="key-test" ${testing ? 'disabled' : ''}>重新测试</button>` : ''}
+               <button class="btn primary" type="button" id="key-generate">${current.has_key ? '重新生成密钥' : '生成密钥'}</button>`}
+        </div>`)
+      $('dialog').classList.toggle('is-busy', busy)
+      if (generating) {
+        const input = $('key-password')
+        setTimeout(() => { try { input.focus() } catch {} }, 30)
+        $('key-back').onclick = () => { mode = 'status'; password = ''; error = ''; draw() }
+        $('key-submit').onclick = () => { void submit() }
+        input.addEventListener('keydown', event => { if (event.key === 'Enter') void submit() })
+        input.value = password
+        input.addEventListener('input', () => { password = input.value })
+      } else {
+        if (current.has_key) $('key-test').onclick = () => { void runTest() }
+        $('key-generate').onclick = () => { mode = 'password'; error = ''; draw() }
+      }
+    }
+
+    const runTest = async () => {
+      if (!current.has_key) return
+      testing = true
+      test = null
+      draw()
+      try {
+        test = await api('POST', 'resource', { action: 'verify', resource: { id: current.id } })
+      } catch (caught) {
+        test = { error: caught }
+      }
+      testing = false
+      if (!$('dialog').innerHTML) return
+      draw()
+    }
+
+    const submit = async () => {
+      if (!password) { $('key-password')?.focus(); return }
+      busy = true
+      error = ''
+      draw()
+      try {
+        const doc = await api('POST', 'resource', {
+          action: 'register_key',
+          resource: { id: current.id },
+          password,
+          force: Boolean(current.has_key),
+        })
+        Object.assign(current, doc.resource || {})
+        current.has_key = true
+        busy = false
+        mode = 'status'
+        password = ''
+        test = null
+        notice = doc.replaced
+          ? (doc.old_removed
+            ? '已生成新密钥，并移除了本扩展之前创建的那把旧密钥；其他密钥未动。'
+            : '已生成新密钥，但旧密钥没有移除（可能不是本扩展创建的）；旧密钥仍然有效。')
+          : '密钥已生成并写入服务器。'
+        draw()
+        await load()
+      } catch (caught) {
+        busy = false
+        error = `${caught.message || String(caught)}${caught.hint ? ` · ${caught.hint}` : ''}`
+        draw()
+      }
+    }
+
+    draw()
+    if (current.has_key) void runTest()
+  }
+
+
+  // ------------------------------------------------------------------ events
+  document.addEventListener('click', async event => {
+    const close = event.target.closest('[data-act="close"]')
+    if (close) { closeDialog(); return }
+    const pageButton = event.target.closest('[data-page]')
+    if (pageButton) { showPage(pageButton.dataset.page); return }
+    const button = event.target.closest('[data-act]')
+    if (!button) return
+    const action = button.dataset.act
+    try {
+      if (action === 'refresh') { await load(); return }
+      if (action === 'add') { resourceDialog(null); return }
+      if (action === 'edit') {
+        resourceDialog((state?.resources || []).find(item => item.id === button.dataset.id))
+        return
+      }
+      if (action === 'key') {
+        keyDialog((state?.resources || []).find(item => item.id === button.dataset.id))
+        return
+      }
+      if (action === 'delete') {
+        const id = button.dataset.id
+        confirmDialog({
+          title: `删除资源 ${id}？`, sub: '同时撤销它上面的挂载，这个操作不可撤销',
+          body: '<ul class="confirm-list"><li><svg class="i i-sm"><use href="#i-x"/></svg><span>资源名与能力声明</span></li><li><svg class="i i-sm"><use href="#i-x"/></svg><span>已存的私钥</span></li><li><svg class="i i-sm"><use href="#i-x"/></svg><span>该资源上的全部挂载</span></li></ul>',
+          okText: '删除', danger: true,
+          onOk: () => api('POST', 'resource', { action: 'delete', resource: { id } }),
+        })
+        return
+      }
+    } catch (error) {
+      fault(error)
+    }
+  })
+
+  $('scrim').addEventListener('click', event => { if (event.target === $('scrim')) closeDialog() })
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && dialogOpen) closeDialog() })
+
+  async function load() {
+    try {
+      state = await api('GET', 'state')
+      state.audit = state.audit || []
+      render()
+    } catch (error) {
+      pageError(error)
+    }
+  }
+
+  render()
+  post('dshmu:ready', { kit: 1 })
+  void load()
+  setInterval(() => { if (!dialogOpen) void load() }, 5000)
+})()
+</script>
+</body>
+</html>

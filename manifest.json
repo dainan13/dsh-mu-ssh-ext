@@ -1,0 +1,75 @@
+{
+  "name": "ssh",
+  "version": "2.1.4",
+  "summary": "SSH 资源代理（跨端：地址与凭据留在扩展 jail 内）",
+  "requires": {
+    "dsh-mu": ">=0.96",
+    "jail-api": 1,
+    "ext-ui": 1
+  },
+  "service": {
+    "kind": "jail",
+    "socket": "/run/dsh-mu/ssh/api.sock",
+    "entry": "/opt/ext/p/broker.py",
+    "after": [
+      "dsh-mu-gateway",
+      "dsh-mud"
+    ]
+  },
+  "net": {
+    "egress": [
+      "127.0.0.1/32",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    ]
+  },
+  "admin": {
+    "socket": "/run/dsh-mu/ssh/admin.sock",
+    "url": "/ext/ssh/",
+    "tab": "SSH 资源",
+    "ui": {
+      "kit": 1,
+      "chrome": "host"
+    },
+    "nav": {
+      "label": "SSH 资源",
+      "icon": "terminal",
+      "order": 10
+    },
+    "pages": [
+      {
+        "id": "resources",
+        "label": "资源",
+        "default": true
+      },
+      {
+        "id": "access",
+        "label": "接入"
+      },
+      {
+        "id": "audit",
+        "label": "审计"
+      },
+      {
+        "id": "doctor",
+        "label": "自检"
+      }
+    ]
+  },
+  "cgroup": {
+    "cpu": "1",
+    "memory": "512M",
+    "pids": 256
+  },
+  "user_api": true,
+  "risk": "high",
+  "plugin": {
+    "dir": "plugin"
+  },
+  "limits": {
+    "max_sessions": 16,
+    "idle_timeout_s": 0,
+    "max_ssh_children": 32
+  }
+}

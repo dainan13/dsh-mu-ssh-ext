@@ -1,0 +1,17 @@
+# build outputs (never shipped in the repository)
+dist/
+stage/
+release/
+*.apk
+bundles/*.tgz
+dsh/*.tgz
+dsh/node_modules/
+plugin/node_modules/
+node_modules/
+
+# language caches
+__pycache__/
+p/**/__pycache__/
+*.pyc
+p/**/*.pyc
+.pytest_cache/

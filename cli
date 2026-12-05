@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""``dsh-muctl ext cli ssh …`` — operator CLI for the SSH extension.
+
+Runs *inside* the extension jail (the platform invokes ``/opt/ext/cli`` through
+``dsh-mu-jail``), so it talks to the local admin socket and never to a resource.
+dsh-mu >= 0.39 mounts two unix-socket directories into the appliance: the admin
+one for the gateway/CLI, the api one for instances.  The gateway token is the
+per-extension ``<data>/admin.token`` file the platform writes at ``ext reload``.
+
+  dsh-muctl ext cli ssh doctor
+  dsh-muctl ext cli ssh resource list
+  dsh-muctl ext cli ssh resource add --id docker-a --address 10.0.0.5:22 --user root --key-file /var/lib/ext/tmp/key
+  dsh-muctl ext cli ssh pair list
+  dsh-muctl ext cli ssh pair approve ABC234 --user alice --trust
+  dsh-muctl ext cli ssh instance revoke dockerA
+  dsh-muctl ext cli ssh audit -n 30
+  dsh-muctl ext cli ssh health --json
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import shutil
+import socket
+import stat
+import sys
+
+EXT_DATA = os.environ.get("DSHMU_EXT_DATA") or "/var/lib/ext"
+ADMIN_SOCKET = os.environ.get("DSHMU_EXT_ADMIN_SOCK") or "/run/dsh-mu-ext/admin/admin.sock"
+API_SOCKET = os.environ.get("DSHMU_EXT_API_SOCK") or "/run/dsh-mu-ext/api/api.sock"
+EXT_TOKEN_HEADER = "X-DSH-MU-Ext-Token"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a unix socket (http.client has no native support)."""
+
+    def __init__(self, path: str, timeout: float = 20):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.unix_path)
+
+
+def ext_token() -> str:
+    try:
+        with open(os.path.join(EXT_DATA, "admin.token"), encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def call(method: str, path: str, body: dict | None = None, socket_path: str | None = None) -> dict:
+    payload = None if body is None else json.dumps(body).encode()
+    headers = {"Accept": "application/json", EXT_TOKEN_HEADER: ext_token()}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    conn = UnixHTTPConnection(socket_path or ADMIN_SOCKET)
+    try:
+        conn.request(method, path, body=payload, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        try:
+            doc = json.loads(raw or b"{}")
+        except ValueError:
+            doc = {"error": {"message": raw.decode("utf-8", "replace")[:300]}}
+        if response.status >= 400:
+            fault = doc.get("error", {})
+            raise SystemExit(f"错误：{fault.get('message', response.reason)}"
+                             + (f"\n下一步：{fault['hint']}" if fault.get("hint") else ""))
+        return doc
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, OSError) as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        raise SystemExit(f"错误：连不上扩展 admin socket（{socket_path or ADMIN_SOCKET}，{exc}）\n"
+                         "下一步：dsh-muctl ext status ssh / dsh-muctl ext logs ssh") from None
+    finally:
+        conn.close()
+
+
+def state() -> dict:
+    return call("GET", "/admin/api/state")
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
+    print(line)
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+# ------------------------------------------------------------------- doctor
+def cmd_doctor(args) -> int:
+    problems = 0
+    warnings = 0
+    doc = None
+    try:
+        doc = state()
+    except SystemExit as exc:
+        print(f"FAIL  service         {exc}")
+        return 1
+    health = doc.get("health") or {}
+    if health.get("ok") is True:
+        print(f"PASS  service         运行中（{health.get('service')} {health.get('version')}，"
+              f"已运行 {health.get('uptime_s')}s）")
+    else:
+        print("FAIL  service         /health 没有返回 ok")
+        problems += 1
+    for label, path, expect_socket in (
+        ("api sock", API_SOCKET, True),
+        ("admin sock", ADMIN_SOCKET, True),
+    ):
+        try:
+            info = os.stat(path)
+            if expect_socket and not stat.S_ISSOCK(info.st_mode):
+                print(f"FAIL  {label:<12} {path} 不是 socket")
+                problems += 1
+            elif stat.S_IMODE(info.st_mode) != 0o660:
+                print(f"WARN  {label:<12} {path} 权限 {oct(stat.S_IMODE(info.st_mode))}（期望 0660）")
+                warnings += 1
+            else:
+                print(f"PASS  {label:<12} {path} 0660")
+        except OSError as exc:
+            print(f"FAIL  {label:<12} {path} 不存在（{exc.strerror}）")
+            problems += 1
+    try:
+        api_health = call("GET", "/health", socket_path=API_SOCKET)
+        if api_health.get("ok") is True:
+            print("PASS  api health     api.sock /health 有应答")
+        else:
+            print("FAIL  api health     api.sock /health 没有返回 ok")
+            problems += 1
+    except SystemExit:
+        print("FAIL  api health     api.sock 无应答")
+        problems += 1
+    token_path = os.path.join(EXT_DATA, "admin.token")
+    if os.path.exists(token_path):
+        mode = stat.S_IMODE(os.stat(token_path).st_mode)
+        print(f"PASS  gateway token  {token_path} {oct(mode)}"
+              if mode == 0o600 else f"WARN  gateway token  {token_path} 权限 {oct(mode)}（期望 0600）")
+        if mode != 0o600:
+            warnings += 1
+    else:
+        print(f"WARN  gateway token  {token_path} 还没生成（ext reload 会写入）")
+        warnings += 1
+    ssh = (doc.get("ssh") or {}).get("binary") or "ssh"
+    if shutil.which(ssh):
+        print(f"PASS  ssh client     {shutil.which(ssh)}")
+    else:
+        print(f"FAIL  ssh client     找不到 {ssh}（rootfs 缺 openssh-client？）")
+        problems += 1
+    data = doc.get("data_dir") or "/var/lib/ext"
+    if os.path.isdir(data) and os.access(data, os.W_OK):
+        print(f"PASS  data dir       {data} 可写")
+    else:
+        print(f"FAIL  data dir       {data} 不可写")
+        problems += 1
+    resources = doc.get("resources") or []
+    print(f"PASS  resources      {len(resources)} 个" if resources
+          else "WARN  resources      还没有资源，用 `resource add` 添加")
+    if not resources:
+        warnings += 1
+    for row in resources:
+        key_path = os.path.join(data, "keys", row["id"])
+        if row.get("has_key"):
+            mode = stat.S_IMODE(os.stat(key_path).st_mode) if os.path.exists(key_path) else 0
+            if mode == 0o600:
+                print(f"PASS  key {row['id']:<10} 0600")
+            else:
+                print(f"FAIL  key {row['id']:<10} 权限是 {oct(mode)}，应为 0600")
+                problems += 1
+        else:
+            print(f"WARN  key {row['id']:<10} 没有私钥，只能密码登录（本扩展不支持）")
+            warnings += 1
+    for problem in health.get("problems") or []:
+        print(f"FAIL  catalog        {problem}")
+        problems += 1
+    pairs = doc.get("pairs") or []
+    if pairs:
+        print(f"WARN  pairs          {len(pairs)} 个待批准配对，用 `pair list` 查看")
+        warnings += 1
+    else:
+        print("PASS  pairs          没有待批准请求")
+    tokens = sum(int(row.get("tokens") or 0) for row in doc.get("instances") or [])
+    print(f"PASS  instances      {len(doc.get('instances') or [])} 个已配对实例，{tokens} 个有效令牌")
+    if args.json:
+        print(json.dumps({"problems": problems, "warnings": warnings}, ensure_ascii=False))
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------- resources
+def cmd_resource(args) -> int:
+    if args.action == "list":
+        doc = state()
+        rows = []
+        for row in doc.get("resources") or []:
+            rows.append([row["id"], row.get("address") or "-", row.get("user") or "-",
+                         ",".join(row.get("caps") or []), row.get("owner") or "*",
+                         "有" if row.get("has_key") else "无", row.get("note") or ""])
+        if args.json:
+            print(json.dumps(doc.get("resources") or [], ensure_ascii=False, indent=2))
+            return 0
+        print_table(["ID", "地址", "登录", "能力", "归属", "私钥", "备注"], rows)
+        return 0
+    if args.action == "add":
+        if not args.id or not args.address:
+            raise SystemExit("错误：需要 --id 和 --address")
+        key_pem = ""
+        if args.key_stdin:
+            key_pem = sys.stdin.read()
+        elif args.key_file:
+            try:
+                with open(args.key_file, encoding="utf-8") as handle:
+                    key_pem = handle.read()
+            except OSError as exc:
+                raise SystemExit(f"错误：读不到 {args.key_file}（{exc}）")
+        elif not sys.stdin.isatty():
+            key_pem = sys.stdin.read()
+        resource = {
+            "id": args.id, "address": args.address, "user": args.user,
+            "caps": [item for item in (args.caps or "ssh:exec").split(",") if item],
+            "owner": args.owner, "allow": [item for item in (args.allow or "").split(",") if item],
+            "note": args.note or "", "key_pem": key_pem,
+        }
+        call("POST", "/admin/api/resource", {"action": "save", "resource": resource})
+        print(f"已保存资源 {args.id}（私钥{'已入库' if key_pem.strip() else '未提供'}）")
+        return 0
+    if args.action in ("rm", "delete"):
+        if not args.id:
+            raise SystemExit("错误：需要 --id")
+        doc = call("POST", "/admin/api/resource", {"action": "delete", "resource": {"id": args.id}})
+        print(f"已删除 {args.id}，同时撤销 {doc.get('revoked', 0)} 个挂载")
+        return 0
+    if args.action == "register-key":
+        if not args.id:
+            raise SystemExit("错误：需要 --id")
+        if args.password_stdin or not sys.stdin.isatty():
+            password = sys.stdin.readline().rstrip("\n")
+        else:
+            import getpass
+            password = getpass.getpass("服务器密码（只用于本次注册）: ")
+        if not password:
+            raise SystemExit("错误：密码为空")
+        doc = call("POST", "/admin/api/resource",
+                   {"action": "register_key", "resource": {"id": args.id}, "password": password})
+        print(f"已注册密钥 {doc.get('fingerprint') or ''}".rstrip())
+        return 0
+    if args.action == "verify":
+        if not args.id:
+            raise SystemExit("错误：需要 --id")
+        doc = call("POST", "/admin/api/resource", {"action": "verify", "resource": {"id": args.id}})
+        print(doc.get("stdout") or doc.get("stderr") or "")
+        print("PASS" if doc.get("ok") else "FAIL", f"exit={doc.get('exit')}")
+        return 0 if doc.get("ok") else 1
+    raise SystemExit(f"错误：未知动作 {args.action}")
+
+
+# -------------------------------------------------------------------- pairs
+def cmd_pair(args) -> int:
+    doc = state()
+    if args.action == "list":
+        rows = [[row.get("pair", ""), row.get("instance", ""), row.get("code", ""),
+                 row.get("label") or "", str(row.get("expires", "") - int(__import__("time").time()))]
+                for row in doc.get("pairs") or []]
+        if args.json:
+            print(json.dumps(doc.get("pairs") or [], ensure_ascii=False, indent=2))
+            return 0
+        if not rows:
+            print("没有待批准的配对请求。")
+            return 0
+        print_table(["PAIR", "实例", "配对码", "标签", "剩余秒"], rows)
+        return 0
+    if args.action in ("approve", "deny"):
+        if not args.code:
+            raise SystemExit("错误：需要配对码")
+        match = [row for row in doc.get("pairs") or []
+                 if str(row.get("code", "")).upper() == args.code.upper()
+                 or row.get("pair") == args.code]
+        if not match:
+            raise SystemExit("错误：没有这个配对码（可能已批准或过期）")
+        pair_id = match[0]["pair"]
+        if args.action == "deny":
+            call("POST", "/admin/api/pair", {"action": "deny", "pair": pair_id})
+            print(f"已拒绝 {match[0]['instance']}")
+            return 0
+        call("POST", "/admin/api/pair", {"action": "approve", "pair": pair_id,
+                                        "user": args.user, "trust": bool(args.trust)})
+        print(f"已批准 {match[0]['instance']}（账号 {args.user}，自动批准={'是' if args.trust else '否'}）")
+        return 0
+    raise SystemExit(f"错误：未知动作 {args.action}")
+
+
+# ---------------------------------------------------------------- instances
+def cmd_instance(args) -> int:
+    doc = state()
+    rows = [[row.get("instance", ""), row.get("user") or "*",
+             "是" if row.get("trusted") else "否", str(row.get("tokens") or 0)]
+            for row in doc.get("instances") or []]
+    if args.action == "list":
+        if args.json:
+            print(json.dumps(doc.get("instances") or [], ensure_ascii=False, indent=2))
+            return 0
+        if not rows:
+            print("还没有实例配对。让插件发起配对，再用 `pair approve` 批准。")
+            return 0
+        print_table(["实例", "账号", "自动批准", "令牌"], rows)
+        return 0
+    if args.action in ("trust", "untrust", "revoke"):
+        if not args.name:
+            raise SystemExit("错误：需要实例名")
+        call("POST", "/admin/api/instance", {"action": args.action, "instance": args.name})
+        print(f"已对 {args.name} 执行 {args.action}")
+        return 0
+    raise SystemExit(f"错误：未知动作 {args.action}")
+
+
+# -------------------------------------------------------------------- audit
+def cmd_audit(args) -> int:
+    doc = call("GET", f"/admin/api/audit?limit={int(args.lines)}")
+    events = doc.get("events") or []
+    if args.json:
+        print(json.dumps(events, ensure_ascii=False, indent=2))
+        return 0
+    rows = []
+    for event in events:
+        rows.append([
+            str(event.get("ts", "")), str(event.get("kind", "")),
+            str(event.get("instance") or "-"), str(event.get("session") or "-")[:12],
+            str(event.get("resource") or "-"), str(event.get("mount") or "-")[:10],
+            str(event.get("exit") if event.get("exit") is not None else
+                (event.get("bytes") if event.get("bytes") is not None else "-")),
+        ])
+    print_table(["TS", "KIND", "INSTANCE", "SESSION", "RESOURCE", "MOUNT", "EXIT/BYTES"], rows)
+    return 0
+
+
+def cmd_health(args) -> int:
+    doc = call("GET", "/admin/api/state")
+    health = doc.get("health") or {}
+    if args.json:
+        print(json.dumps(health, ensure_ascii=False, indent=2))
+        return 0 if health.get("ok") else 1
+    print(f"service   {health.get('service')} {health.get('version')}")
+    print(f"uptime    {health.get('uptime_s')}s")
+    print(f"resources {health.get('resources')}")
+    print(f"mounts    {health.get('mounts')}")
+    for problem in health.get("problems") or []:
+        print(f"problem   {problem}")
+    return 0 if health.get("ok") and not health.get("problems") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="dsh-muctl ext cli ssh",
+                                     description="SSH 扩展（服务 P）运维命令")
+    parser.add_argument("--json", action="store_true", help="机器可读输出")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="自检（平台 `dsh-muctl ext doctor ssh` 会调用）")
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(func=cmd_doctor)
+
+    resource = sub.add_parser("resource", help="资源目录（地址与私钥只在这里维护）")
+    resource.add_argument("action", choices=["list", "add", "rm", "delete", "verify", "register-key"])
+    resource.add_argument("--id")
+    resource.add_argument("--address", help="host 或 host:port")
+    resource.add_argument("--user", default="root", help="远端登录用户")
+    resource.add_argument("--caps", help="逗号分隔：ssh:exec,ssh:terminal,ssh:transfer")
+    resource.add_argument("--owner", default="*", help="归属账号，* 表示所有账号")
+    resource.add_argument("--allow", help="额外允许的账号，逗号分隔")
+    resource.add_argument("--note", help="面板上显示的名字")
+    resource.add_argument("--key-file", help="私钥文件（jail 内路径）")
+    resource.add_argument("--key-stdin", action="store_true", help="从标准输入读私钥")
+    resource.add_argument("--password-stdin", action="store_true",
+                          help="register-key：从标准输入读服务器密码（只用于本次注册）")
+    resource.add_argument("--json", action="store_true")
+    resource.set_defaults(func=cmd_resource)
+
+    pair = sub.add_parser("pair", help="实例配对请求")
+    pair.add_argument("action", choices=["list", "approve", "deny"])
+    pair.add_argument("code", nargs="?", help="配对码")
+    pair.add_argument("--user", default="*", help="批准给哪个平台账号")
+    pair.add_argument("--trust", action="store_true", help="以后该实例自动批准")
+    pair.add_argument("--json", action="store_true")
+    pair.set_defaults(func=cmd_pair)
+
+    instance = sub.add_parser("instance", help="已配对实例")
+    instance.add_argument("action", choices=["list", "trust", "untrust", "revoke"])
+    instance.add_argument("name", nargs="?")
+    instance.add_argument("--json", action="store_true")
+    instance.set_defaults(func=cmd_instance)
+
+    audit = sub.add_parser("audit", help="审计（append-only，不含地址/令牌/命令内容）")
+    audit.add_argument("-n", "--lines", type=int, default=30)
+    audit.add_argument("--json", action="store_true")
+    audit.set_defaults(func=cmd_audit)
+
+    health = sub.add_parser("health", help="服务状态")
+    health.add_argument("--json", action="store_true")
+    health.set_defaults(func=cmd_health)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
