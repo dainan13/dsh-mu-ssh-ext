@@ -104,6 +104,19 @@ post-install 会把 `rootfs.tar.gz` 解到 `/var/lib/dsh-mu/extensions/ssh/rootf
 `EXT_DATA` 布局），然后执行 `dsh-muctl ext reload`：注册清单、把
 `bundles/dsh-client-ssh-2.1.3.tgz` 导入为 `source=apk` 的受管资产、拉起服务。
 
+## 3b. 发布（GitHub Actions）
+
+仓库包含 `.github/workflows/release.yml`：
+
+- GitHub 网站：Actions → release → Run workflow；
+- `version` 留空时使用 `manifest.json.version`（没有 `VERSION` 文件）；
+- 填了 `version` 只是校验，必须等于 manifest，不会自动改 source；
+- tag 触发时要求 `v<manifest.version>` 与 manifest 一致；
+- 客户端插件版本独立，workflow 不会改 `plugin/package.json`；
+- 产物三件套：`dsh-mu-ssh-ext.apk`、`dsh-mu-ssh-ext-<ver>-r0.apk`、`SHA256SUMS`；
+- 在 Alpine 3.24 容器里构建 rootfs/apk；插件在 Node 24 上构建。
+
+
 **装/升级扩展后必须重启每个实例**（`dsh-muctl instance restart <name>`）：api socket
 目录是在实例启动时只读绑进 jail 的，已在运行的实例不会自动带上。
 新实例会自动带上。
